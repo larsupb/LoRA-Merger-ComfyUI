@@ -1,3 +1,58 @@
+# Patched Fork of LoRA-Merger-ComfyUI (for mergekit 0.1.5)
+
+This is a copy of `LoRA-Merger-ComfyUI` v2.4.0, patched to work with current ComfyUI 0.41 and `mergekit 0.1.5`. The original in `EZ/MERGER/LoRA-Merger-ComfyUI-main` remains untouched.
+
+Installation: copy this folder into `ComfyUI/custom_nodes/` and restart ComfyUI.
+No additional dependencies required: `mergekit` and `lxml` are already bundled with ComfyUI.
+
+## Why the Original Crashed
+
+```
+ImportError: cannot import name 'REGISTERED_MERGE_METHODS' from 'mergekit.merge_methods'
+```
+
+In mergekit 0.1.5, the API was rewritten: the registry became a `registered_methods()` function, task classes (`GTATask`, `LinearMergeTask`, `SlerpTask`, `NuSlerpTask`, `KarcherMerge`, `ModelStockMergeTask`) were replaced with spec objects and the functional `merge_tensors()` API, and the `dtype` and `is_embed` fields were removed from `WeightInfo` (which caused the Pydantic validator to crash right after the initial fix). A one-line patch isn't enough here.
+
+## What Changed
+
+| File | Change |
+|---|---|
+| `src/merge/algorithms.py` | Removed imports of mergekit task classes; GTA and SCE are delegated to native implementations in `gta.py` (which were already in the repo and replicate mergekit's math); `linear` / `slerp` / `nuslerp` / `nearswap` go through `mergekit.merge_methods.merge_tensors`; `karcher` was already native — only the dead import was removed |
+| `src/merge/utils.py` | `WeightInfo(name=...)` without `dtype` (in 0.1.5, dtype lives on `GatherTensors`) |
+| `src/lora_mergekit_merge.py` | Same update for `WeightInfo` |
+| `src/experimental/checkpoint_merge.py` | Deleted: the folder lacks an `__init__.py`, the file is never imported anywhere, and it was built entirely on the removed API |
+| `tests/test_interp_delta_merge.py` | `WeightInfo(name=...)` |
+| `tests/test_gta_parity.py` | Deleted: its reference oracle was `GTATask`, which no longer exists in 0.1.5; sparsification parity checks with mergekit are preserved in `test_gta_sparsify.py` |
+
+Behavior remains unchanged: the GTA family and SCE were already computed natively on deltas (`gta.py` + `merged_delta_to_lora`), while interpolation modes use the exact same mergekit methods — just through their new entry point.
+
+## Limitations Introduced by mergekit Itself
+
+- **NuSlerp requires exactly two LoRAs.** In 0.1.5, the method contract specifies `max_non_base=2`, and the N-input variant no longer exists. Passing 3+ inputs now causes the node to fail with an explicit error message.
+- **`int8_mask`** in GTA modes is still accepted for workflow/settings compatibility, but is not used on deltas (same as before the patch: native `gta_merge` does not take this argument).
+
+## Verification
+
+`tests/` contains 13 standalone tests, plus several requiring `pytest` (which is not installed in the ComfyUI venv).
+Test run on real ComfyUI 0.41 + PyTorch 2.14:
+
+```
+ok  test_interp_integration.py      3/3   (slerp/nuslerp/karcher/nearswap via the actual node)
+ok  test_interp_fidelity.py         1/1
+ok  test_interp_delta_merge.py      5/5
+ok  test_gta_merge.py               5/5
+ok  test_gta_behavior.py            3/3
+ok  test_gta_sparsify.py           12/12
+ok  test_merge_node_names.py        6/6
+ok  test_merger_vram_offload.py     ok
+ok  test_blocks.py                  ok
+--  test_decomposition / spectral_norm / types / utility / validation: requires pytest
+```
+
+End-to-end run on three real MOSS-LoRAs: full file, 269 modules, `task_arithmetic` + `normalize=True` + `refactor_method="rSVD"` — completed in 125s on CPU, 0 non-finite tensors, rank 32 across all layers, deviation from the exact delta mean of 0.0028% (mean) / 0.0078% (max). The remaining modes were verified on a subset of 13 modules (including the largest ones).
+
+==========================================================================
+
 # LoRA Power-Merger ComfyUI
 
 Advanced LoRA merging for ComfyUI with Mergekit integration, supporting 8+ merge algorithms including TIES, DARE, SLERP, and more. Features modular architecture, SVD decomposition, selective layer filtering, and comprehensive validation.
