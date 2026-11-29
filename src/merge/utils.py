@@ -32,13 +32,14 @@ def create_map(
     Args:
         key: Layer key identifier
         tensors: Dictionary mapping model references to tensors
-        dtype: Data type for the weight info
+        dtype: Data type for the weight info (unused: mergekit 0.1.5 dropped
+            WeightInfo.dtype, the dtype now lives on GatherTensors)
 
     Returns:
         ImmutableMap of WeightInfo objects for each model reference
     """
     return ImmutableMap({
-        r: WeightInfo(name=f'model{i}.{key}', dtype=dtype)
+        r: WeightInfo(name=f'model{i}.{key}')
         for i, r in enumerate(tensors.keys())
     })
 
