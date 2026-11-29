@@ -48,7 +48,7 @@ def _delta(seed):
 def _blend_unit(method, deltas, margs):
     """Reference blend computed directly with unit weights (mirrors the helper)."""
     tm, wm = {}, {}
-    wi = WeightInfo(name="k.merge", dtype=torch.float32, is_embed=False)
+    wi = WeightInfo(name="k.merge")
     for i, d in enumerate(deltas):
         ref = ModelReference(model=ModelPath(path=f"k.{i}"))
         tm[ref] = d

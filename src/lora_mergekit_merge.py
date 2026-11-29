@@ -261,7 +261,7 @@ Outputs:
                     # UNet layers: use advanced merge method
                     tensor_map = {}
                     tensor_weight_map = {}
-                    weight_info = WeightInfo(name=f'{key}.merge', dtype=dtype, is_embed=False)
+                    weight_info = WeightInfo(name=f'{key}.merge')
                     for i, t in enumerate(tensors_):
                         ref = ModelReference(model=ModelPath(path=f'{key}.{i}'))
                         tensor_map[ref] = t

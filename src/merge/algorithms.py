@@ -12,25 +12,21 @@ Each function follows the same signature expected by mergekit.
 
 import logging
 from typing import Dict, Optional, Any
-from contextlib import contextmanager
 
 import torch
 from mergekit.architecture import WeightInfo
 from mergekit.common import ModelReference, ModelPath, ImmutableMap
 from mergekit.io.tasks import GatherTensors
-from mergekit.merge_methods import REGISTERED_MERGE_METHODS
-from mergekit.merge_methods.generalized_task_arithmetic import GTATask
-from mergekit.merge_methods.karcher import KarcherMerge
-from mergekit.merge_methods.linear import LinearMergeTask
-from mergekit.merge_methods.nearswap import nearswap_merge as mergekit_nearswap_merge
-from mergekit.merge_methods.nuslerp import NuSlerpTask
-from mergekit.merge_methods.sce import sce_merge as mergekit_sce_merge
-from mergekit.merge_methods.slerp import SlerpTask
-from mergekit.sparsify import RescaleNorm
-import mergekit.sparsify as sparsify_module
+from mergekit.merge_methods import merge_tensors
 
 from .utils import apply_weights_to_tensors, create_map, create_tensor_param
-from .gta import sce_delta_merge, karcher_delta_merge
+from .gta import sce_delta_merge, karcher_delta_merge, gta_merge
+
+
+def _weights_of(tensor_parameters: ImmutableMap[ModelReference, Any], refs) -> list:
+    """Веса входа из per-tensor параметров, которые строит process_key."""
+    return [float(tensor_parameters[ref]["weight"]) for ref in refs]
+
 
 def generalized_task_arithmetic_merge(
     tensors: Dict[ModelReference, torch.Tensor],
@@ -59,63 +55,31 @@ def generalized_task_arithmetic_merge(
 
     Returns:
         Merged tensor
+
+    Считается нативно на дельтах (gta.gta_merge), без задачных классов mergekit:
+    в mergekit 0.1.5 их больше нет, а gta.py повторяет ту же математику и не
+    материализует [N, out, in].
     """
     method_args = method_args or {}
 
-    # Determine exact GTA mode based on settings
-    mode = method_args['mode']
-    if mode == "dare":
-        mode = "dare_ties" if method_args.get('sign_consensus_algorithm') else "dare_linear"
-    elif mode == "breadcrumbs" and method_args.get('sign_consensus_algorithm'):
-        mode = "breadcrumbs_ties"
-    elif mode == "della" and not method_args.get('sign_consensus_algorithm'):
-        mode = "della_linear"
+    refs = list(tensors.keys())
+    deltas = [tensors[ref] for ref in refs]
+    weights = torch.tensor(_weights_of(tensor_parameters, refs),
+                           dtype=deltas[0].dtype, device=deltas[0].device)
 
-    # Get the mergekit method implementation
-    method = REGISTERED_MERGE_METHODS.get(mode)
-    if not method:
-        raise ValueError(f"Unknown GTA mode: {mode}")
-
-    # Create base model (dummy zeros tensor)
-    # This is required by GTA but has no effect since LoRAs are already deltas
-    zeros_tensor = torch.zeros_like(list(tensors.values())[0])
-    base_model_ref = ModelReference(model=ModelPath(path='zeros.base'))
-    tensors[base_model_ref] = zeros_tensor
-
-    # Add base tensor to parameters
-    param_map = {base_model_ref: ImmutableMap({"weight": 0.0})}
-    for k, v in tensor_parameters.items():
-        param_map[k] = v
-    tensor_parameters = ImmutableMap(param_map)
-
-    # Determine rescale norm strategy
-    rescale_norm = method_args.get("rescale_norm", "default")
-    if rescale_norm == "default":
-        rescale_norm = RescaleNorm.l1 if getattr(method, "default_rescale", False) else None
-    elif rescale_norm == "none":
-        rescale_norm = None
-    elif rescale_norm == "l1":
-        rescale_norm = RescaleNorm.l1
-    elif rescale_norm == "l2":
-        rescale_norm = RescaleNorm.l2
-    elif rescale_norm == "linf":
-        rescale_norm = RescaleNorm.linf
-
-    # Create and execute GTA task
-    task = GTATask(
-        method=method,
-        tensors=gather_tensors,
-        base_model=base_model_ref,
-        weight_info=weight_info,
-        gather_tensors=gather_tensors,
-        tensor_parameters=tensor_parameters,
-        int8_mask=method_args.get('int8_mask', False),
+    merged = gta_merge(
+        deltas,
+        weights,
+        mode=method_args['mode'],
         normalize=method_args.get('normalize', False),
-        lambda_=method_args.get('lambda_', 1.0),
-        rescale_norm=rescale_norm
+        density=method_args.get('density', 1.0),
+        epsilon=method_args.get('epsilon', 0.0),
+        gamma=method_args.get('gamma', 0.0),
+        sign_consensus_algorithm=method_args.get('sign_consensus_algorithm', False),
+        rescale_norm=method_args.get('rescale_norm', 'default'),
     )
 
-    return task.execute(tensors=tensors)
+    return merged * method_args.get('lambda_', 1.0)
 
 
 def linear_merge(
@@ -141,14 +105,16 @@ def linear_merge(
     """
     method_args = method_args or {}
 
-    task = LinearMergeTask(
-        gather_tensors=gather_tensors,
-        tensor_parameters=tensor_parameters,
-        normalize=method_args.get('normalize', False),
-        weight_info=weight_info,
-    )
+    refs = list(tensors.keys())
 
-    return task.execute(tensors=tensors)
+    return merge_tensors(
+        [tensors[ref] for ref in refs],
+        "linear",
+        parameters={
+            "weight": _weights_of(tensor_parameters, refs),
+            "normalize": method_args.get('normalize', False),
+        },
+    )
 
 
 def sce_merge(
@@ -188,9 +154,6 @@ def sce_merge(
         weight = tensor_parameters[ref]["weight"]
         weighted_tensors.append(weight * tensors[ref])
 
-    # Create dummy base tensor (zeros)
-    zeros_tensor = torch.zeros_like(first_tensor)
-
     select_topk = method_args.get('select_topk', 1.0)
 
     logging.debug(
@@ -202,16 +165,15 @@ def sce_merge(
     # mergekit's sce_mask has a shape bug when density<=0 (returns tvs-shaped zeros
     # instead of single-tensor-shaped zeros), causing a cascade of wrong shapes.
     if select_topk <= 0:
-        return zeros_tensor
+        return torch.zeros_like(first_tensor)
 
-    # Execute SCE merge
+    # Считается нативно (gta.sce_delta_merge) на нулевом базовом тензоре, как
+    # mergekit's sce_merge: в mergekit 0.1.5 верхнеуровневый sce_merge принимает
+    # TensorGroup-батчи, а не список тензоров. int8_mask принимается для
+    # совместимости настроек и не меняет результат.
     try:
-        result = mergekit_sce_merge(
-            tensors=weighted_tensors,
-            base_tensor=zeros_tensor,
-            int8_mask=method_args.get('int8_mask', False),
-            select_topk=select_topk
-        )
+        # normalize=True -- нормированное среднее mergekit, а не сумма (см. gta.sce_delta_merge)
+        result = sce_delta_merge(weighted_tensors, select_topk=select_topk, normalize=True)
     except Exception as e:
         logging.error(f"SCE merge failed for {weight_info.name}: {e}")
         raise
@@ -310,7 +272,7 @@ def interp_delta_merge(
         return deltas[0] * strength_scale
 
     tensor_map, weight_map = {}, {}
-    weight_info = WeightInfo(name=f"{key}.merge", dtype=dtype, is_embed=False)
+    weight_info = WeightInfo(name=f"{key}.merge")
     for i, d in enumerate(deltas):
         ref = ModelReference(model=ModelPath(path=f"{key}.{i}"))
         tensor_map[ref] = d
@@ -393,16 +355,16 @@ def slerp_merge(
     # Apply weights to tensors before interpolation
     weighted_tensors = apply_weights_to_tensors(tensors, tensor_parameters)
 
-    first_model_ref = list(weighted_tensors.keys())[0]
-
-    task = SlerpTask(
-        gather_tensors=gather_tensors,
-        base_model=first_model_ref,
-        weight_info=weight_info,
-        t=method_args.get('t', 0.5)
+    # mergekit 0.1.5: slerp -- базовый тензор плюс ровно один вход, t задаёт долю
+    # второго; старый SlerpTask брал базой первый вход, здесь то же самое.
+    result = merge_tensors(
+        list(weighted_tensors.values()),
+        "slerp",
+        parameters={"t": method_args.get('t', 0.5)},
+        base_index=0,
     )
 
-    return task.execute(tensors=weighted_tensors) * method_args.get('lambda_', 1.0)
+    return result * method_args.get('lambda_', 1.0)
 
 
 def nuslerp_merge(
@@ -432,19 +394,29 @@ def nuslerp_merge(
     """
     method_args = method_args or {}
 
+    refs = list(tensors.keys())
     # Ensure all tensors are contiguous (required for .view() operations)
-    contiguous_tensors = {k: v.contiguous() for k, v in tensors.items()}
+    values = [tensors[ref].contiguous() for ref in refs]
 
-    task = NuSlerpTask(
-        gather_tensors=gather_tensors,
-        tensor_parameters=tensor_parameters,
-        weight_info=weight_info,
-        row_wise=method_args.get('nuslerp_row_wise', False),
-        flatten=method_args.get('nuslerp_flatten', False),
-        base_model=None
+    # mergekit 0.1.5 сделал NuSLERP парным: контракт max_non_base=2, t берётся из
+    # весов как w1/(w0+w1). N-входового варианта в текущем mergekit нет.
+    if len(values) != 2:
+        raise ValueError(
+            f"NuSLERP смешивает ровно два LoRA (в mergekit 0.1.5 это парный метод), получено {len(values)}. "
+            "Для большего числа используйте SLERP попарно, Linear или Task Arithmetic."
+        )
+
+    result = merge_tensors(
+        values,
+        "nuslerp",
+        parameters={
+            "weight": _weights_of(tensor_parameters, refs),
+            "nuslerp_row_wise": method_args.get('nuslerp_row_wise', False),
+            "nuslerp_flatten": method_args.get('nuslerp_flatten', False),
+        },
     )
 
-    return task.execute(tensors=contiguous_tensors) * method_args.get('lambda_', 1.0)
+    return result * method_args.get('lambda_', 1.0)
 
 
 def nearswap_merge(
@@ -479,20 +451,16 @@ def nearswap_merge(
     # Apply weights to tensors
     weighted_tensors = apply_weights_to_tensors(tensors, tensor_parameters)
 
-    # Extract first model as base
-    first_model_ref = list(weighted_tensors.keys())[0]
-    first_model = weighted_tensors.pop(first_model_ref)
-
     # Ensure exactly two models
-    if len(weighted_tensors) != 1:
+    if len(weighted_tensors) != 2:
         raise RuntimeError("NearSwap merge expects exactly two models")
 
-    second_model = list(weighted_tensors.values())[0]
-
-    result = mergekit_nearswap_merge(
-        base_tensor=first_model,
-        tensors=[second_model],
-        t=method_args.get('similarity_threshold', 0.001)
+    # mergekit 0.1.5: nearswap -- базовый тензор и один вход, t = порог сходства
+    result = merge_tensors(
+        list(weighted_tensors.values()),
+        "nearswap",
+        parameters={"t": method_args.get('similarity_threshold', 0.001)},
+        base_index=0,
     )
 
     return result * method_args.get('lambda_', 1.0)
